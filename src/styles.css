@@ -153,3 +153,15 @@ label.file { position: relative; }
 .info-btn { width: 1.15rem; height: 1.15rem; border-radius: 50%; border: 1px solid var(--muted); background: none; color: var(--muted); font-size: 0.7rem; font-weight: 700; font-family: Georgia, serif; font-style: italic; line-height: 1; padding: 0; display: inline-grid; place-items: center; -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; }
 .info-btn:hover, .info-btn[aria-expanded='true'] { color: var(--text); border-color: var(--text); }
 .info-pop { position: fixed; z-index: 50; background: var(--raised); border: 1px solid var(--line); border-radius: 0.5rem; padding: 0.55rem 0.7rem; font-size: 0.82rem; line-height: 1.4; color: var(--text); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35); text-align: left; }
+
+/* ---------- Scanning several slips ---------- */
+.slip-item.skipped { opacity: 0.6; }
+.slip-head { display: flex; align-items: center; gap: 0.75rem; }
+.slip-head img { width: 56px; height: 80px; object-fit: cover; object-position: top; border-radius: 0.4rem; border: 1px solid var(--line); flex: none; }
+.slip-head > div { flex: 1; min-width: 0; }
+.include { flex-direction: row; align-items: center; gap: 0.35rem; color: var(--text); font-size: 0.9rem; }
+.include input { width: 1.2rem; height: 1.2rem; accent-color: var(--accent); }
+.slip-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; }
+@media (max-width: 480px) { .slip-fields { grid-template-columns: 1fr; } }
+.save-bar { position: sticky; bottom: 0.5rem; z-index: 3; }
+@media (max-width: 860px) { .save-bar { bottom: calc(4rem + env(safe-area-inset-bottom)); } }

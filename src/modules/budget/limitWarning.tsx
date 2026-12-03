@@ -37,14 +37,17 @@ export function overLimitBy(spending: WeekSpending | null, category: Category | 
 }
 
 // Soft warnings for a category limit and for the daily pool. Never blocks saving.
-export function LimitWarning({ spending, category, amount, date }: {
+// `amount` is checked against the category limit and `dailyAmount` (default: the
+// same) against the daily pool, so a batch of slips can count earlier slips too.
+export function LimitWarning({ spending, category, amount, date, dailyAmount = amount }: {
   spending: WeekSpending | null
   category: Category | undefined
   amount: number
   date: string
+  dailyAmount?: number
 }) {
   const over = overLimitBy(spending, category, amount, date)
-  const overDaily = overDailyBy(spending?.daily, amount, date, todayISO())
+  const overDaily = overDailyBy(spending?.daily, dailyAmount, date, todayISO())
   return (
     <>
       {over > 0 && category && (

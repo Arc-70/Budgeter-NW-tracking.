@@ -1,5 +1,5 @@
-import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
-import { errorText, todayISO } from '../../lib/format'
+import { useEffect, useRef, useState, type ChangeEvent } from 'react'
+import { errorText, money, todayISO } from '../../lib/format'
 import { Info } from '../../components/Info'
 import { LimitWarning, useWeekSpending } from '../budget/limitWarning'
 import { matchCategory, type Rule } from '../rules/matchCategory'
@@ -8,26 +8,35 @@ import { addSlipTransaction, listCategories, slipAlreadyAdded } from '../transac
 import type { Category } from '../transactions/types'
 import { readSlip, type SlipDraft } from './readSlip'
 
-type Stage = 'pick' | 'reading' | 'confirm'
+// One picked slip, from reading through to saving. Every field is editable.
+interface Item {
+  key: string
+  file: File
+  preview: string
+  status: 'waiting' | 'reading' | 'ready' | 'failed'
+  draft: SlipDraft | null
+  error: string | null
+  duplicate: 'saved' | 'batch' | null // already in the database, or twice in this batch
+  include: boolean
+  amount: string
+  date: string
+  categoryId: string
+  note: string
+  pickedByHand: boolean
+}
+
+let nextKey = 0
 
 export function ScanScreen() {
-  const [stage, setStage] = useState<Stage>('pick')
+  const [items, setItems] = useState<Item[]>([])
   const [categories, setCategories] = useState<Category[]>([])
-  const [draft, setDraft] = useState<SlipDraft | null>(null)
-  const [preview, setPreview] = useState<string | null>(null)
-  const [duplicate, setDuplicate] = useState(false)
+  const [rules, setRules] = useState<Rule[]>([])
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-
-  // The confirm form. Everything the reader found is editable.
-  const [amount, setAmount] = useState('')
-  const [date, setDate] = useState(todayISO())
-  const [categoryId, setCategoryId] = useState('')
-  const [note, setNote] = useState('')
-  const [rules, setRules] = useState<Rule[]>([])
-  const [pickedByHand, setPickedByHand] = useState(false)
+  const [saving, setSaving] = useState(false)
   const [saves, setSaves] = useState(0)
   const spending = useWeekSpending(saves)
+  const reading = useRef(false)
 
   useEffect(() => {
     Promise.all([listCategories(), listRules()])
@@ -38,153 +47,276 @@ export function ScanScreen() {
       .catch((err) => setError(errorText(err, 'Could not load categories')))
   }, [])
 
+  // Free the image previews when leaving the screen.
+  const itemsRef = useRef(items)
+  itemsRef.current = items
+  useEffect(() => () => itemsRef.current.forEach((i) => URL.revokeObjectURL(i.preview)), [])
+
   // Keyword rules: your note is checked first, then the words on the slip itself.
   const suggest = (noteText: string, slipText: string) => matchCategory(noteText, rules) ?? matchCategory(slipText, rules) ?? ''
 
-  function changeNote(value: string) {
-    setNote(value)
-    if (!pickedByHand && draft) setCategoryId(suggest(value, draft.text))
-  }
+  const update = (key: string, changes: Partial<Item>) =>
+    setItems((list) => list.map((i) => (i.key === key ? { ...i, ...changes } : i)))
 
-  async function pick(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0]
-    e.target.value = '' // so the same file can be picked again
-    if (!file) return
-    setError(null)
+  // Read slips one at a time (the reader handles one image at a time).
+  useEffect(() => {
+    const next = items.find((i) => i.status === 'waiting')
+    if (!next || reading.current) return
+    reading.current = true
+    update(next.key, { status: 'reading' })
+    ;(async () => {
+      try {
+        const draft = await readSlip(next.file, todayISO())
+        const inDatabase = draft.dedupeKey ? await slipAlreadyAdded(draft.dedupeKey) : false
+        setItems((list) => {
+          const twiceInBatch = draft.dedupeKey !== null && list.some((i) => i.key !== next.key && i.draft?.dedupeKey === draft.dedupeKey)
+          const duplicate = inDatabase ? 'saved' : twiceInBatch ? 'batch' : null
+          return list.map((i) =>
+            i.key !== next.key
+              ? i
+              : {
+                  ...i,
+                  status: 'ready',
+                  draft,
+                  duplicate,
+                  include: duplicate === null,
+                  amount: draft.amount === null ? '' : String(draft.amount),
+                  date: draft.date ?? todayISO(),
+                  note: draft.memo ?? '', // start from the memo written on the slip, if there is one
+                  categoryId: suggest(draft.memo ?? '', draft.text),
+                },
+          )
+        })
+      } catch (err) {
+        update(next.key, { status: 'failed', error: errorText(err, 'Could not read that image'), include: false })
+      } finally {
+        reading.current = false
+        setItems((list) => [...list]) // wake this effect for the next waiting slip
+      }
+    })()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items])
+
+  function pick(e: ChangeEvent<HTMLInputElement>) {
+    const files = [...(e.target.files ?? [])]
+    e.target.value = '' // so the same files can be picked again
+    if (files.length === 0) return
     setMessage(null)
-    setStage('reading')
-    if (preview) URL.revokeObjectURL(preview)
-    setPreview(URL.createObjectURL(file))
-    try {
-      const result = await readSlip(file, todayISO())
-      setDraft(result)
-      setAmount(result.amount === null ? '' : String(result.amount))
-      setDate(result.date ?? todayISO())
-      setNote(result.memo ?? '') // start from the memo written on the slip, if there is one
-      setPickedByHand(false)
-      setCategoryId(suggest(result.memo ?? '', result.text))
-      setDuplicate(result.dedupeKey ? await slipAlreadyAdded(result.dedupeKey) : false)
-      setStage('confirm')
-    } catch (err) {
-      setError(errorText(err, 'Could not read that image'))
-      setStage('pick')
-    }
+    setError(null)
+    const added: Item[] = files.map((file) => ({
+      key: String(nextKey++),
+      file,
+      preview: URL.createObjectURL(file),
+      status: 'waiting',
+      draft: null,
+      error: null,
+      duplicate: null,
+      include: false,
+      amount: '',
+      date: todayISO(),
+      categoryId: '',
+      note: '',
+      pickedByHand: false,
+    }))
+    setItems((list) => [...list, ...added])
   }
 
-  async function save(e: FormEvent) {
-    e.preventDefault()
-    if (!draft) return
-    try {
-      await addSlipTransaction(
-        { type: 'expense', amount: Number(amount), date, category_id: categoryId || null, note: note.trim() || null },
-        draft.dedupeKey,
-      )
-      setSaves((n) => n + 1)
-      setMessage('Saved. Scan another slip whenever you like.')
-      setDraft(null)
-      setStage('pick')
-    } catch (err) {
-      setError(errorText(err, 'Could not save'))
+  function remove(key: string) {
+    const item = items.find((i) => i.key === key)
+    if (item) URL.revokeObjectURL(item.preview)
+    setItems((list) => list.filter((i) => i.key !== key))
+  }
+
+  function clearAll() {
+    items.forEach((i) => URL.revokeObjectURL(i.preview))
+    setItems([])
+  }
+
+  const toSave = items.filter((i) => i.status === 'ready' && i.include)
+  const stillReading = items.filter((i) => i.status === 'waiting' || i.status === 'reading').length
+  const invalid = toSave.filter((i) => !(Number(i.amount) > 0) || !i.date)
+
+  async function saveAll() {
+    if (invalid.length > 0) {
+      setError('Every ticked slip needs an amount and a date.')
+      return
     }
+    setSaving(true)
+    setError(null)
+    let saved = 0
+    for (const item of toSave) {
+      try {
+        await addSlipTransaction(
+          { type: 'expense', amount: Number(item.amount), date: item.date, category_id: item.categoryId || null, note: item.note.trim() || null },
+          item.draft!.dedupeKey,
+        )
+        saved++
+        URL.revokeObjectURL(item.preview)
+        setItems((list) => list.filter((i) => i.key !== item.key))
+      } catch (err) {
+        update(item.key, { error: errorText(err, 'Could not save') })
+      }
+    }
+    setSaving(false)
+    setSaves((n) => n + 1)
+    const failed = toSave.length - saved
+    setMessage(
+      `Saved ${saved} ${saved === 1 ? 'slip' : 'slips'}.` + (failed > 0 ? ` ${failed} could not be saved; see the slips below.` : ''),
+    )
   }
 
   const picker = (label: string, className: string) => (
     <label className={`${className} file`}>
       {label}
-      <input className="visually-hidden" type="file" accept="image/*" onChange={pick} />
+      <input className="visually-hidden" type="file" accept="image/*" multiple onChange={pick} />
     </label>
   )
 
-  if (stage === 'reading') {
-    return (
-      <div className="stack narrow">
-        <h2>Scan slip</h2>
-        <div className="card">
-          {preview && <img className="slip-img" src={preview} alt="The slip being read" />}
-          <p>Reading the slip on this device…</p>
-          <p className="muted small">The first scan takes longer while the reader loads.</p>
-        </div>
-      </div>
-    )
-  }
-
-  if (stage === 'confirm' && draft) {
-    return (
-      <form className="stack narrow" onSubmit={save}>
-        <h2>
-          Check slip
-          <Info>Read on this device. Fix anything that's wrong before saving.</Info>
-        </h2>
-        <div className="card">
-          {preview && <img className="slip-img" src={preview} alt="The slip that was read" />}
-          <p className="small">
-            <b>{draft.bank ?? 'Bank not recognised'}</b>
-            <span className="muted">
-              {!draft.dedupeKey
-                ? ' · no QR or transaction ID found, so duplicates cannot be checked'
-                : draft.dedupeKey.startsWith('TXT:')
-                  ? ' · no QR, using the printed transaction ID to spot duplicates'
-                  : ' · QR read'}
-            </span>
-          </p>
-          {duplicate && <p className="note">This slip has already been added. Saving it again will be refused.</p>}
-          {draft.amount === null && <p className="note">Could not read the amount. Type it in below.</p>}
-          {draft.date === null && <p className="note">Could not read the date, so today is filled in. Check it.</p>}
-          <label>
-            Amount (THB)
-            <input value={amount} onChange={(e) => setAmount(e.target.value)} type="number" inputMode="decimal" min="0" step="0.01" required />
-          </label>
-          <label>
-            Date
-            <input value={date} onChange={(e) => setDate(e.target.value)} type="date" max={todayISO()} required />
-          </label>
-          <label>
-            Category
-            <select
-              value={categoryId}
-              onChange={(e) => {
-                setCategoryId(e.target.value)
-                setPickedByHand(true)
-              }}
-            >
-              <option value="">Uncategorised</option>
-              {categories.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Note
-            <input value={note} onChange={(e) => changeNote(e.target.value)} placeholder="Optional, for yourself" />
-          </label>
-          <LimitWarning spending={spending} category={categories.find((c) => c.id === categoryId)} amount={Number(amount)} date={date} />
-          {error && <p className="error">{error}</p>}
-          <button className="primary" disabled={duplicate}>
-            Looks right, save
-          </button>
-          {picker('Scan a different slip', 'ghost')}
-        </div>
-      </form>
-    )
-  }
+  // Running totals, so warnings account for earlier slips in the same batch.
+  let batchTotal = 0
+  const categoryTotals = new Map<string, number>()
 
   return (
     <div className="stack narrow">
       <h2>
-        Scan slip
+        Scan slips
         <Info>
-          The image is read on this device and never uploaded. Works with SCB, Kasikorn (K PLUS and MAKE), Bangkok Bank and
-          TrueMoney slips; you confirm everything before it saves.
+          Pick one slip or many at once. Images are read on this device and never uploaded. Works with SCB, Kasikorn (K PLUS
+          and MAKE), Bangkok Bank and TrueMoney slips; you check everything before it saves.
         </Info>
       </h2>
-      <div className="card">
-        {message && <p className="note">{message}</p>}
-        <p>Pick a slip screenshot or take a photo of one.</p>
-        {error && <p className="error">{error}</p>}
-        {picker('Choose slip', 'primary')}
-      </div>
+
+      {items.length === 0 ? (
+        <div className="card">
+          {message && <p className="note">{message}</p>}
+          <p>Pick slip screenshots or take a photo. You can choose several at once.</p>
+          {error && <p className="error">{error}</p>}
+          {picker('Choose slips', 'primary')}
+        </div>
+      ) : (
+        <>
+          <div className="card">
+            {message && <p className="note">{message}</p>}
+            <p>
+              {stillReading > 0
+                ? `Reading slip ${items.length - stillReading + 1} of ${items.length} on this device…`
+                : `${items.length} ${items.length === 1 ? 'slip' : 'slips'} read. Check them, then save.`}
+            </p>
+            {stillReading > 0 && <p className="muted small">The first slip takes longer while the reader loads.</p>}
+            <div className="row">
+              {picker('+ Add more', 'ghost')}
+              <button className="ghost inline" onClick={clearAll} disabled={saving}>
+                Clear all
+              </button>
+            </div>
+          </div>
+
+          {items.map((item, index) => {
+            const amount = Number(item.amount) || 0
+            const counts = item.status === 'ready' && item.include
+            const categoryBefore = categoryTotals.get(item.categoryId) ?? 0
+            const batchBefore = batchTotal
+            if (counts) {
+              batchTotal += amount
+              categoryTotals.set(item.categoryId, categoryBefore + amount)
+            }
+            const draft = item.draft
+            return (
+              <div className={`card slip-item ${counts ? '' : 'skipped'}`} key={item.key}>
+                <div className="slip-head">
+                  <img src={item.preview} alt={`Slip ${index + 1}`} />
+                  <div>
+                    <b>Slip {index + 1}</b>
+                    <p className="muted small">
+                      {item.status === 'waiting' && 'Waiting…'}
+                      {item.status === 'reading' && 'Reading…'}
+                      {item.status === 'failed' && 'Could not read this image'}
+                      {item.status === 'ready' &&
+                        `${draft!.bank ?? 'Bank not recognised'} · ${
+                          !draft!.dedupeKey ? 'no QR or ID, duplicates not checked' : draft!.dedupeKey.startsWith('TXT:') ? 'checked by transaction ID' : 'QR read'
+                        }`}
+                    </p>
+                  </div>
+                  {item.status === 'ready' && (
+                    <label className="include">
+                      <input type="checkbox" checked={item.include} onChange={(e) => update(item.key, { include: e.target.checked })} />
+                      Save
+                    </label>
+                  )}
+                  <button className="link" aria-label={`Remove slip ${index + 1}`} onClick={() => remove(item.key)} disabled={saving}>
+                    ✕
+                  </button>
+                </div>
+
+                {item.duplicate === 'saved' && <p className="note">Already added before. Saving it again will be refused.</p>}
+                {item.duplicate === 'batch' && <p className="note">Same slip as one above, so it's unticked.</p>}
+                {item.status === 'ready' && draft!.amount === null && <p className="note">Could not read the amount. Type it in.</p>}
+                {item.status === 'ready' && draft!.date === null && <p className="note">Could not read the date, so today is filled in.</p>}
+                {item.error && <p className="error">{item.error}</p>}
+
+                {item.status === 'ready' && (
+                  <div className="slip-fields">
+                    <label>
+                      Amount (THB)
+                      <input value={item.amount} onChange={(e) => update(item.key, { amount: e.target.value })} type="number" inputMode="decimal" min="0" step="0.01" />
+                    </label>
+                    <label>
+                      Date
+                      <input value={item.date} onChange={(e) => update(item.key, { date: e.target.value })} type="date" max={todayISO()} />
+                    </label>
+                    <label>
+                      Category
+                      <select value={item.categoryId} onChange={(e) => update(item.key, { categoryId: e.target.value, pickedByHand: true })}>
+                        <option value="">Uncategorised</option>
+                        {categories.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Note
+                      <input
+                        value={item.note}
+                        placeholder="Optional, for yourself"
+                        onChange={(e) =>
+                          update(item.key, {
+                            note: e.target.value,
+                            ...(item.pickedByHand ? {} : { categoryId: suggest(e.target.value, draft!.text) }),
+                          })
+                        }
+                      />
+                    </label>
+                  </div>
+                )}
+
+                {counts && (
+                  <LimitWarning
+                    spending={spending}
+                    category={categories.find((c) => c.id === item.categoryId)}
+                    amount={categoryBefore + amount}
+                    dailyAmount={batchBefore + amount}
+                    date={item.date}
+                  />
+                )}
+              </div>
+            )
+          })}
+
+          <div className="card save-bar">
+            {error && <p className="error">{error}</p>}
+            <button className="primary" disabled={saving || toSave.length === 0} onClick={saveAll}>
+              {saving
+                ? 'Saving…'
+                : toSave.length === 0
+                  ? 'Nothing ticked to save'
+                  : `Save ${toSave.length} ${toSave.length === 1 ? 'slip' : 'slips'} · ${money(toSave.reduce((s, i) => s + (Number(i.amount) || 0), 0))}`}
+            </button>
+            {stillReading > 0 && <p className="muted small">You can save the slips already read while the rest finish.</p>}
+          </div>
+        </>
+      )}
     </div>
   )
 }
