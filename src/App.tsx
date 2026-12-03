@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { isConfigured } from './config'
 import { AuthScreen } from './modules/auth/AuthScreen'
 import { useSession } from './modules/auth/useSession'
@@ -18,9 +18,29 @@ const PAGES: { id: Page; label: string }[] = [
   { id: 'settings', label: 'Settings' },
 ]
 
+// The tab lives in the address (#scan, #settings…), so the phone's back button
+// or back gesture returns to the previous tab instead of closing the app.
+const pageFromHash = (): Page => {
+  const id = window.location.hash.slice(1)
+  return PAGES.some((p) => p.id === id) ? (id as Page) : 'week'
+}
+
 export function App() {
   const session = useSession()
-  const [page, setPage] = useState<Page>('week')
+  const [page, setPageState] = useState<Page>(pageFromHash)
+
+  useEffect(() => {
+    const sync = () => setPageState(pageFromHash())
+    window.addEventListener('popstate', sync)
+    return () => window.removeEventListener('popstate', sync)
+  }, [])
+
+  function setPage(next: Page) {
+    if (next === page) return
+    window.history.pushState(null, '', `#${next}`)
+    setPageState(next)
+    window.scrollTo(0, 0)
+  }
 
   if (!isConfigured) {
     return (

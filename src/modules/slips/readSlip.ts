@@ -36,7 +36,17 @@ function readQr(canvas: HTMLCanvasElement): string | null {
 
 export async function readSlip(file: Blob, today: string): Promise<SlipDraft> {
   // 'from-image' turns camera photos the right way up (iPhone photos are stored rotated).
-  const image = await createImageBitmap(file, { imageOrientation: 'from-image' })
+  let image: ImageBitmap
+  try {
+    image = await createImageBitmap(file, { imageOrientation: 'from-image' })
+  } catch {
+    const heif = /hei[cf]/i.test(file.type) || /\.hei[cf]$/i.test((file as File).name ?? '')
+    throw new Error(
+      heif
+        ? 'This photo is in HEIF format, which the browser cannot open. Take a screenshot of the slip instead, or turn off "High efficiency pictures" in the camera settings.'
+        : 'This file could not be opened as an image.',
+    )
+  }
   const scaled = draw(image, image.width >= 1000 && image.width <= 1600 ? image.width : TARGET_WIDTH)
 
   // Step 1: the QR code gives the bank and a unique reference (never the amount).
